@@ -3,7 +3,7 @@
 A self-contained Reticulum/LXMF mesh node on a Raspberry Pi Zero 2W. It combines a LoRa radio (RNode), an RTL-SDR receiver and a set of small web apps, and serves them over its own Wi-Fi hotspot. It needs no internet, no cloud service and no display. Power it up, join its Wi-Fi from a phone or laptop, open a browser, and you get:
 
 - a live **spectrum and waterfall** of the band around the LoRa frequency,
-- **LXMF chat** with other Reticulum users over LoRa,
+- **LXMF chat** with other Reticulum users over LoRa, with a **Ping** button that shows round trip, hops, RSSI, SNR and link quality,
 - a list of **nodes announcing** themselves on the mesh,
 - a **noise-floor graph** from the RNode,
 - a **live node map**,
@@ -172,9 +172,17 @@ A Python bridge between Reticulum/LXMF and the browser:
   - The history is kept in SQLite (`~/messages.db`), so it survives restarts.
   - **Hash deduplication:** MeshChat nodes can appear under several LXMF addresses, and these are merged into one conversation.
   - **Name sanitisation:** garbage bytes in announced display names are stripped before display.
+- **Ping:** the **📶 Ping** button in the Messages header (enabled once a node is selected) tests the selected node and shows the result in a popup. Reticulum has no ping that every node answers (`rnprobe` only works where probes are switched on), but every LXMF, NomadNet and propagation destination accepts a *link*. So a ping:
+  1. finds a path, requesting one if none is known (waits up to 30 s), and recalls the node's identity,
+  2. works out the destination type (`lxmf.delivery`, `lxmf.propagation` or `nomadnetwork.node`) from the hash,
+  3. opens an `RNS.Link` with physical-layer stats switched on (`track_phy_stats`), and waits for it (RNS's own establishment timeout, about 13 s at 1 hop, longer for more hops),
+  4. closes the link at once. About four small packets on air; no message is sent.
+
+  The popup shows the progress lines, then either **Reply** (link round trip in ms, hops, interface, the relay's transport hash for 2 hops or more, **RSSI / SNR / Q** of the reply as this node's RNode heard it, link set-up rate, destination type, and whether the path was already known) or **No reply** with the reason. Raw values, no "good/bad" labels. The signal values describe only the **last hop towards this node**: the other side's view of us isn't sent back. Interface, next hop and signal come from rnsd over its RPC socket, because rns-web, as a shared-instance client, only sees "Local shared instance" itself. One ping runs at a time (a second one gets "another ping is running"); **Ping again**, **Close**, Esc or a click outside the box. WebSocket: command `{"cmd":"ping","dest":"<hash>"}`, events `ping_status` and `ping_result`; each result is also logged (`journalctl -u rns-web | grep "] Ping "`).
+- **Reload after a restart:** the `identity` message carries rns-web's start time. An open page that reconnects to a restarted rns-web (update, radio change) reloads itself, so it never keeps running old page code. It doesn't reload while text is typed in the message box.
 - **Noise floor:** once a second, `rnstatus -j` is queried for the RNode's noise-floor reading. The result is pushed to the browser as a `noise_sample` event. The same query also writes the RNode state (up, bitrate, noise, time) to `/dev/shm/raspi20-rnode.json` for the landing server's Radio pane.
 
-The WebSocket on 8083 carries live events: announces, messages, receipts, noise samples and "announce list cleared". It also takes commands: get announces, get conversations, get one conversation, send a message, announce, and get identity.
+The WebSocket on 8083 carries live events: announces, messages, receipts, noise samples, "announce list cleared" and ping progress/results. It also takes commands: get announces, get conversations, get one conversation, send a message, announce, get identity, and ping.
 
 ### Combined view — port 8084
 
@@ -459,6 +467,8 @@ A press of a Shutdown button isn't a crash. It shows in the previous boot's jour
 | The Radio pane says "RNode not up" after Apply | The settings aren't valid for the RNode, or it was unplugged. Press **Undo last**. Check `journalctl -u rnsd`. |
 | The Radio and Services panes stay empty | The landing service (port 80) isn't running: `sudo systemctl restart landing`. |
 | rnsd keeps restarting with "rnsd is not the shared instance" | Something else holds the `@rns/default` socket: `ss -xlpn \| grep rns/default`. Stop that program; rnsd then starts normally. |
+| Ping says "No reply" now and then | One lost packet on a busy channel is enough (every RNode is deaf while it transmits, relays add airtime). Press **Ping again**. Several in a row with a direct path: the node may hear us only through a relay; compare with a ping from the other side. |
+| A new feature doesn't show on a page that was already open | The page predates the auto-reload. Reload it once (Ctrl+Shift+R). |
 | No announces and no messages | Run `~/rns-web-venv/bin/rnstatus`. Check that the RNode interface is up and the radio settings match your network. Restart `rnsd`, then `rns-web`. |
 | "Terminal in use elsewhere" | Another browser tab has the terminal open. Only one session at a time is allowed. Close the other one. |
 | An edit to `sdr-index.html` on the Pi has no effect | The page is built into the binary. Rebuild on the desktop. |

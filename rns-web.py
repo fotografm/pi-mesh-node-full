@@ -64,6 +64,9 @@ ANNOUNCE_INTERVAL = 900             # seconds — 15 minutes
 _loop: asyncio.AbstractEventLoop = None
 _clients: set = set()
 _clients_lock = threading.Lock()
+# Sent with "identity": an open page that reconnects to a restarted rns-web
+# reloads itself, so it never keeps running old page code after an update.
+SERVER_STARTED = time.time()
 _announces: dict = {}               # hash_hex → announce dict
 _announces_lock = threading.Lock()
 _router: LXMF.LXMRouter = None
@@ -487,6 +490,125 @@ def clear_announces() -> int:
     log.info("Announce list cleared (%d entries)", n)
     return n
 
+# ── Ping (button next to the selected node) ──────────────────────────────────
+# Reticulum has no ping that every node answers (rnprobe only works where
+# probes are switched on). Every LXMF / NomadNet / propagation destination
+# does accept a link, so a ping = find a path, open a link, time the round
+# trip, close the link. About 4 small packets on air, no message.
+
+PING_ASPECTS = [("lxmf", "delivery"), ("lxmf", "propagation"), ("nomadnetwork", "node")]
+PING_PATH_TIMEOUT = 30    # s to wait for a path / the node's identity
+PING_LINK_TIMEOUT = 60    # s to wait for the link (slow LoRa settings, several hops)
+_ping_lock = threading.Lock()
+
+
+def ping_node(dest_hex: str, status) -> dict:
+    """Blocking; status(text) reports progress. Returns the result dict."""
+    try:
+        dest_hash = bytes.fromhex(dest_hex)
+    except ValueError:
+        return {"ok": False, "error": "not a destination hash"}
+    if _local_dest and dest_hash == _local_dest.hash:
+        return {"ok": False, "error": "that is this node itself"}
+
+    t0 = time.time()
+    path_requested = False
+    if not RNS.Transport.has_path(dest_hash) or RNS.Identity.recall(dest_hash) is None:
+        status("No path known: requesting one…")
+        RNS.Transport.request_path(dest_hash)
+        path_requested = True
+        while time.time() - t0 < PING_PATH_TIMEOUT:
+            if RNS.Transport.has_path(dest_hash) and RNS.Identity.recall(dest_hash) is not None:
+                break
+            time.sleep(0.2)
+        else:
+            return {"ok": False, "error": "no path found within %d s (node off air, or out of reach)"
+                    % PING_PATH_TIMEOUT, "path_requested": True}
+    path_s = time.time() - t0
+
+    identity = RNS.Identity.recall(dest_hash)
+    destination = None
+    for aspects in PING_ASPECTS:
+        d = RNS.Destination(identity, RNS.Destination.OUT, RNS.Destination.SINGLE, *aspects)
+        if d.hash == dest_hash:
+            destination, kind = d, ".".join(aspects)
+            break
+    if destination is None:
+        return {"ok": False, "error": "unknown destination type (not LXMF or NomadNet)"}
+
+    hops = RNS.Transport.hops_to(dest_hash)
+    # rns-web is a shared-instance client: its own next hop is always the
+    # local socket. Ask rnsd (RPC) for the real interface and next hop.
+    iface_name, next_hop = "?", None
+    try:
+        ret = RNS.Reticulum.get_instance()
+        iface_name = ret.get_next_hop_if_name(dest_hash) or "?"
+        nh = ret.get_next_hop(dest_hash)
+        if nh and nh != dest_hash and (hops or 0) > 1:   # 1 hop = no relay
+            next_hop = nh.hex()
+    except Exception as e:
+        log.debug("ping: next hop lookup failed: %s", e)
+    status("Path: %s hop%s via %s%s. Opening a link…" % (
+        hops, "" if hops == 1 else "s", iface_name,
+        (", next hop <%s>" % next_hop) if next_hop else ""))
+
+    up, down = threading.Event(), threading.Event()
+    t1 = time.time()
+    link = RNS.Link(destination, established_callback=lambda l: up.set(),
+                    closed_callback=lambda l: down.set())
+    # RSSI / SNR / quality of the link proof as our RNode received it (the
+    # last hop, towards us). rnsd has them; RNS asks it by packet hash.
+    link.track_phy_stats(True)
+    while not up.is_set() and not down.is_set() and time.time() - t1 < PING_LINK_TIMEOUT:
+        time.sleep(0.05)
+    link_s = time.time() - t1
+    result = {"kind": kind, "hops": hops, "iface": iface_name, "next_hop": next_hop,
+              "path_requested": path_requested, "path_s": round(path_s, 2)}
+    if up.is_set():
+        rtt = link.rtt
+        def num(v, nd=1):
+            try:
+                return round(float(v), nd) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+        rate = link.get_establishment_rate()
+        result.update(ok=True, rtt_ms=round(rtt * 1000) if rtt else None,
+                      link_s=round(link_s, 2),
+                      rssi=num(link.get_rssi(), 0), snr=num(link.get_snr()),
+                      q=num(link.get_q(), 0), est_bps=num(rate, 0))
+        link.teardown()
+    else:
+        try:
+            link.teardown()
+        except Exception:
+            pass
+        result.update(ok=False, error="no answer: link not established after %.0f s" % link_s)
+    log.info("Ping %s: %s", dest_hex[:12], result)
+    return result
+
+
+async def run_ping(ws, dest_hex: str):
+    loop = asyncio.get_event_loop()
+
+    def status(text):
+        asyncio.run_coroutine_threadsafe(
+            ws.send(json.dumps({"type": "ping_status", "dest": dest_hex, "text": text})), loop)
+
+    if not _ping_lock.acquire(blocking=False):
+        await ws.send(json.dumps({"type": "ping_result", "dest": dest_hex,
+                                  "result": {"ok": False, "error": "another ping is running"}}))
+        return
+    try:
+        result = await loop.run_in_executor(None, ping_node, dest_hex, status)
+    except Exception as e:
+        result = {"ok": False, "error": str(e)}
+    finally:
+        _ping_lock.release()
+    try:
+        await ws.send(json.dumps({"type": "ping_result", "dest": dest_hex, "result": result}))
+    except Exception:
+        pass
+
 # ── WebSocket command handler ─────────────────────────────────────────────────
 
 async def handle_ws_command(ws, text: str):
@@ -522,6 +644,10 @@ async def handle_ws_command(ws, text: str):
             ok = send_lxmf(dest, body, title)
             await ws.send(json.dumps({"type": "send_result", "ok": ok, "dest": dest}))
 
+    elif action == "ping":
+        # own task: the socket keeps working while the ping waits on the radio
+        asyncio.ensure_future(run_ping(ws, cmd.get("dest", "")))
+
     elif action == "announce_now":
         await asyncio.get_event_loop().run_in_executor(None, do_announce)
 
@@ -531,6 +657,7 @@ async def handle_ws_command(ws, text: str):
                 "type": "identity",
                 "hash": _local_dest.hash.hex(),
                 "name": DISPLAY_NAME,
+                "started": SERVER_STARTED,
             }))
 
 # ── WebSocket connection handler ──────────────────────────────────────────────
@@ -553,6 +680,7 @@ async def ws_handler(ws):
             "type": "identity",
             "hash": _local_dest.hash.hex(),
             "name": DISPLAY_NAME,
+            "started": SERVER_STARTED,
         }))
 
     try:

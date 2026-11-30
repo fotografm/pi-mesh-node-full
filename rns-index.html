@@ -307,6 +307,36 @@ body {
 #send-btn:hover    { background: #265026; }
 #send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+/* ── Ping button + popup ─────────────────────────────────────────────────── */
+#conv-right { display: flex; align-items: center; gap: 10px; }
+#ping-btn {
+    font-family: monospace; font-size: 10px; letter-spacing: 0.06em;
+    padding: 2px 8px; border-radius: 3px; cursor: pointer;
+    border: 1px solid #2a4a8a; background: #0e1630; color: var(--blue);
+}
+#ping-btn:disabled { opacity: .3; cursor: default; }
+#ping-overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,.6);
+    display: none; align-items: center; justify-content: center; z-index: 50;
+}
+#ping-overlay.show { display: flex; }
+#ping-box {
+    width: min(460px, 92vw); background: var(--bg2); border: 1px solid #33354a;
+    border-radius: 6px; padding: 14px 16px; font-size: 12px; line-height: 1.6;
+}
+#ping-box h3 { font-size: 12px; color: var(--accent); margin-bottom: 8px; font-weight: normal; }
+#ping-box h3 b { color: var(--text); }
+#ping-log div { color: var(--muted); }
+#ping-log .ok   { color: var(--green); font-weight: bold; }
+#ping-log .err  { color: var(--red); font-weight: bold; }
+#ping-log .row  { color: var(--text); }
+#ping-log .sig  { color: var(--yellow); }
+#ping-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+#ping-btns button {
+    font-family: monospace; font-size: 11px; padding: 3px 12px; border-radius: 3px; cursor: pointer;
+    border: 1px solid #33354a; background: var(--bg3); color: var(--text);
+}
+#ping-btns button:disabled { opacity: .3; cursor: default; }
 </style>
 </head>
 <body>
@@ -333,7 +363,8 @@ body {
     <div id="messages-panel">
         <div id="conv-header">
             <span>Messages</span>
-            <span id="conv-title">&#8212; select a node &#8212;</span>
+            <span id="conv-right"><button id="ping-btn" disabled title="Open a link to the selected node and time the round trip">&#x1F4F6; Ping</button>
+            <span id="conv-title">&#8212; select a node &#8212;</span></span>
         </div>
         <div id="messages-list">
             <div class="no-conv">Select a node from the announces panel<br>to open a conversation.</div>
@@ -349,6 +380,17 @@ body {
         </div>
     </div>
 
+</div>
+
+<div id="ping-overlay">
+    <div id="ping-box">
+        <h3>Ping <b id="ping-name"></b> <span id="ping-hash"></span></h3>
+        <div id="ping-log"></div>
+        <div id="ping-btns">
+            <button id="ping-again">&#x1F4F6; Ping again</button>
+            <button id="ping-close">Close</button>
+        </div>
+    </div>
 </div>
 
 <script>
@@ -470,6 +512,7 @@ function renderMessages() {
 
 function selectPeer(hash, name) {
     activePeer = hash;
+    pingBtn.disabled = false;
     unreadHashes.delete(hash);
     updateAlerts();
     convTitle.textContent = name || shortHash(hash);
@@ -565,6 +608,7 @@ function handleAnnouncesCleared() {
     announces = {};
     conversations = {};
     activePeer = null;
+    pingBtn.disabled = true;
     convTitle.innerHTML = '&#8212; select a node &#8212;';
     composeInput.disabled = true;
     sendBtn.disabled      = true;
@@ -622,7 +666,17 @@ function handleMessage(msg) {
     }
 }
 
+let serverStarted = null;
 function handleIdentity(data) {
+    // rns-web restarted since this page loaded (update, radio change): the
+    // page code may be old, so load it again. Only when nothing is typed.
+    if (data.started) {
+        if (serverStarted !== null && data.started !== serverStarted && !composeInput.value.trim()) {
+            location.reload();
+            return;
+        }
+        serverStarted = data.started;
+    }
     myHash = data.hash;
     myHashEl.textContent = shortHash(data.hash);
     myHashEl.title = data.hash + ' \u2014 click to copy full address';
@@ -654,10 +708,72 @@ function connect() {
             case 'identity':      handleIdentity(msg);                   break;
             case 'receipt':       updateReceiptInView(msg.msg_hash, msg.status); break;
             case 'announce_sent': onAnnounceSent();                      break;
+            case 'ping_status':   handlePingStatus(msg);                 break;
+            case 'ping_result':   handlePingResult(msg);                 break;
             case 'announces_cleared': handleAnnouncesCleared();          break;
         }
     };
 }
+
+
+// ── Ping: path + link round trip to the selected node (rns-web "ping") ──────
+const pingBtn     = document.getElementById('ping-btn');
+const pingOverlay = document.getElementById('ping-overlay');
+const pingLog     = document.getElementById('ping-log');
+const pingAgain   = document.getElementById('ping-again');
+let pingDest = null, pingT0 = 0;
+
+function pingLine(text, cls) {
+    const d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = text;
+    pingLog.appendChild(d);
+}
+function startPing(hash) {
+    if (!hash) return;
+    pingDest = hash;
+    const a = announces[hash] || {};
+    document.getElementById('ping-name').textContent = a.name || shortHash(hash);
+    document.getElementById('ping-hash').textContent = '<' + hash + '>';
+    pingLog.innerHTML = '';
+    pingLine(new Date().toLocaleTimeString('en-GB') + '  sending…');
+    pingOverlay.classList.add('show');
+    pingAgain.disabled = true;
+    pingT0 = Date.now();
+    sendCmd({ cmd: 'ping', dest: hash });
+}
+function handlePingStatus(m) {
+    if (m.dest === pingDest) pingLine(m.text);
+}
+function handlePingResult(m) {
+    if (m.dest !== pingDest) return;
+    const r = m.result || {};
+    if (r.ok) {
+        pingLine('Reply: link round trip ' + (r.rtt_ms != null ? r.rtt_ms + ' ms' : '?'), 'ok');
+        pingLine('Hops: ' + r.hops + '   via: ' + r.iface, 'row');
+        if (r.next_hop) pingLine('Next hop (relay): <' + r.next_hop + '>', 'row');
+        if (r.rssi != null || r.snr != null || r.q != null)
+            pingLine('Signal here (last hop):  RSSI ' + (r.rssi != null ? r.rssi + ' dBm' : '?') +
+                     '   SNR ' + (r.snr != null ? r.snr + ' dB' : '?') +
+                     '   Q ' + (r.q != null ? r.q + ' %' : '?'), 'sig');
+        else
+            pingLine('Signal: not reported (reply did not come in over the RNode)', 'row');
+        if (r.est_bps) pingLine('Link set-up rate: ' + (r.est_bps >= 1000 ? (r.est_bps / 1000).toFixed(2) + ' kbps' : r.est_bps + ' bps'), 'row');
+        pingLine('Type: ' + r.kind + '   link up after ' + r.link_s + ' s' +
+                 (r.path_requested ? '   (path found in ' + r.path_s + ' s)' : '   (path was known)'), 'row');
+    } else {
+        pingLine('No reply: ' + (r.error || 'unknown error'), 'err');
+        if (r.hops != null) pingLine('Hops: ' + r.hops + '   via: ' + r.iface +
+                                     (r.next_hop ? '   next hop <' + r.next_hop + '>' : ''), 'row');
+    }
+    pingLine('Total ' + ((Date.now() - pingT0) / 1000).toFixed(1) + ' s');
+    pingAgain.disabled = false;
+}
+pingBtn.addEventListener('click', () => startPing(activePeer));
+pingAgain.addEventListener('click', () => startPing(pingDest));
+document.getElementById('ping-close').addEventListener('click', () => pingOverlay.classList.remove('show'));
+pingOverlay.addEventListener('click', e => { if (e.target === pingOverlay) pingOverlay.classList.remove('show'); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') pingOverlay.classList.remove('show'); });
 
 function sendCmd(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
