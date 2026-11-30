@@ -159,7 +159,13 @@ After=network.target
 [Service]
 Type=simple
 User=user
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/home/user/rns-web-venv/bin/rnsd
+# rns-web polls rnstatus every second. An rnstatus that runs while rnsd starts
+# briefly becomes the shared instance itself; rnsd then attaches to it as a
+# client and never opens the radio. So wait until rnsd OWNS @rns/default,
+# else fail -> restart. (Same as ct155/ct168.) Clients start after this.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 30); do ss -xlpn | grep "@rns/default " | grep -q "pid=$MAINPID," && exit 0; sleep 1; done; echo "rnsd is not the shared instance"; exit 1'
 Restart=on-failure
 RestartSec=5
 
@@ -171,17 +177,20 @@ sudo tee /etc/systemd/system/rns-web.service > /dev/null << 'EOF'
 [Unit]
 Description=RNS Web Bridge (LXMF + Announces)
 After=network.target rnsd.service
+# restarted/stopped with rnsd (radio change); started again with it
+PartOf=rnsd.service
+Wants=rnsd.service
 
 [Service]
 Type=simple
 User=user
-ExecStart=/home/user/rns-web-venv/bin/python3 /home/user/rns-web.py
 WorkingDirectory=/home/user
+ExecStart=/home/user/rns-web-venv/bin/python3 /home/user/rns-web.py
 Restart=on-failure
-RestartSec=5
+RestartSec=10
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target rnsd.service
 EOF
 
 sudo tee /etc/systemd/system/sdr-ws.service > /dev/null << 'EOF'

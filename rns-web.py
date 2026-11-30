@@ -10,6 +10,8 @@ Ports:
     8083  WS    — pushes live JSON events, receives commands
     8084  HTTP  — combined iframe page (RNS left, SDR right)
     8085  WS    — terminal (shell command execution)
+    POST :8082/clear-announces — forget all announces (the "Clear announce
+          lists" button on :8084 calls it via landing-server.py, with rns-map /reset)
 
 Dependencies (install in venv):
     rns==1.1.3  LXMF==0.9.3  websockets peewee<4.0.0  msgpack==1.1.2
@@ -172,14 +174,25 @@ def db_get_conversation(peer_hash: str, limit=100) -> list:
     conn.close()
     return [dict(r) for r in reversed(rows)]
 
+CLEARED_AT_FILE = BASE_DIR / "announces-cleared-at"   # "Clear announce lists" time
+
+def _cleared_at() -> float:
+    try:
+        return float(CLEARED_AT_FILE.read_text().strip())
+    except Exception:
+        return 0.0
+
 def db_get_conversations() -> list:
+    """Chat partners for the Announces list: only those with a message since
+    the last "Clear announce lists" (older messages stay in the DB)."""
     conn = db_connect()
     rows = conn.execute("""
         SELECT peer_hash, peer_name, direction, content, MAX(ts) as ts
         FROM messages
         GROUP BY peer_hash
+        HAVING MAX(ts) > ?
         ORDER BY ts DESC
-    """).fetchall()
+    """, (_cleared_at(),)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -239,31 +252,38 @@ async def auto_announce_loop():
 import re as _re
 import shutil as _shutil
 
+RNODE_STATE = Path("/dev/shm/raspi20-rnode.json")   # read by landing-server.py (Radio pane)
+
 def _parse_rnstatus_noise() -> tuple:
     """
-    Run rnstatus and parse noise floor value only.
-    Returns (noise_db: int|None,)
+    Run `rnstatus -j` once and pick out the RNode interface.
+    Returns (noise_db: int|None,). Also writes RNODE_STATE (up, bitrate,
+    noise, ts) so the landing server's Radio pane needs no rnstatus of its own.
     """
     rnstatus = _shutil.which("rnstatus") or str(Path(STORAGE_PATH).parent / "rns-web-venv" / "bin" / "rnstatus")
+    state = {"ts": time.time(), "up": None, "bitrate": None, "noise": None}
     try:
         import subprocess
         result = subprocess.run(
-            [rnstatus],
+            [rnstatus, "-j"],
             capture_output=True, text=True, timeout=5
         )
-        output = result.stdout + result.stderr
+        data = json.loads(result.stdout)
+        for i in data.get("interfaces", []):
+            if i.get("type") == "RNodeInterface":
+                state.update(up=bool(i.get("status")), bitrate=i.get("bitrate"),
+                             noise=i.get("noise_floor"))
+                break
     except Exception as e:
         log.debug("rnstatus error: %s", e)
-        return (None,)
-
-    noise_db = None
-    for line in output.splitlines():
-        m = _re.search(r'Noise\s+Fl[.\s]+:\s*(-?\d+)\s*dBm', line, _re.IGNORECASE)
-        if m:
-            noise_db = int(m.group(1))
-            break
-
-    return (noise_db,)
+    try:
+        tmp = RNODE_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(RNODE_STATE)
+    except Exception:
+        pass
+    noise_db = state["noise"]
+    return (int(noise_db) if noise_db is not None else None,)
 
 async def noise_poll_loop():
     """Poll rnstatus every second and broadcast noise_sample to all WS clients."""
@@ -455,6 +475,18 @@ def send_lxmf(dest_hash_hex: str, content: str, title: str = "") -> bool:
         log.error("send_lxmf error: %s", e)
         return False
 
+def clear_announces() -> int:
+    """Forget every announce heard so far (the list on :8082), chat partners
+    included. Messages stay in messages.db; a partner comes back in the list
+    with its full history when it announces or sends a message again."""
+    with _announces_lock:
+        n = len(_announces)
+        _announces.clear()
+    CLEARED_AT_FILE.write_text("%f\n" % time.time())   # hides chat partners too, survives restarts
+    _broadcast_from_thread({"type": "announces_cleared"})
+    log.info("Announce list cleared (%d entries)", n)
+    return n
+
 # ── WebSocket command handler ─────────────────────────────────────────────────
 
 async def handle_ws_command(ws, text: str):
@@ -552,7 +584,18 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
         except Exception:
             pass
 
-        if path in STATIC_FILES:
+        method = raw.split(b" ", 1)[0]
+        if method == b"POST" and path == "/clear-announces":
+            n = clear_announces()
+            body = json.dumps({"ok": True, "cleared": n}).encode()
+            header = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode()
+        elif path in STATIC_FILES:
             mime, fpath = STATIC_FILES[path]
             try:
                 body = fpath.read_bytes()
@@ -587,7 +630,7 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
 
 # ── Combined page HTTP handler ────────────────────────────────────────────────
 
-COMBINED_HTML = b"""<!DOCTYPE html>
+COMBINED_HTML = rb"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -605,12 +648,46 @@ html, body { background: #0a0a0a; width: 100%; height: 100%; overflow: hidden; f
 #divider { width: 4px; background: #222233; cursor: col-resize; flex-shrink: 0; }
 #right-col { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; }
 #rns-frame { border: none; flex: 1; min-height: 0; width: 100%; }
-#noise-panel { height: 130px; flex-shrink: 0; background: #0a0a0a; border-top: 2px solid #222233; display: flex; flex-direction: column; }
+#noise-panel { height: 95px; flex-shrink: 0; background: #0a0a0a; border-top: 2px solid #222233; display: flex; flex-direction: column; }
 #noise-titlebar { display: flex; align-items: center; justify-content: space-between; padding: 3px 10px; background: #0d0d0d; border-bottom: 1px solid #1a1a1a; flex-shrink: 0; }
 #noise-titlebar .noise-label { font-size: 10px; color: #aaaadd; text-transform: uppercase; letter-spacing: 0.06em; }
 #noise-reading { font-size: 13px; color: #66dd66; font-weight: bold; letter-spacing: 1px; }
 #noise-chart-container { flex: 1; min-height: 0; padding: 2px 4px; }
 #noiseChart { width: 100% !important; height: 100% !important; display: block; }
+
+/* Radio + Services panes (API on :80, landing-server.py) */
+.pane { flex-shrink: 0; background: #0a0a0a; border-top: 2px solid #222233; color: #d8d8e8; font-size: 12px; }
+.pane-title { display: flex; align-items: center; gap: 10px; padding: 3px 10px; background: #0d0d0d; border-bottom: 1px solid #1a1a1a;
+              font-size: 10px; color: #aaaadd; text-transform: uppercase; letter-spacing: 0.06em; }
+.pane-title .right { margin-left: auto; text-transform: none; letter-spacing: 0; color: #8888aa; }
+#radio-now .on { color: #66dd66; } #radio-now .off { color: #ee6666; }
+#radio-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px 3px; flex-wrap: wrap; }
+#radio-row label { color: #8888aa; display: flex; align-items: center; gap: 4px; }
+#radio-row select, #radio-row input { font-family: monospace; font-size: 12px; background: #0d0f15; color: #d8d8e8;
+    border: 1px solid #33354a; border-radius: 3px; padding: 2px 4px; }
+#r-freq { width: 88px; }
+#radio-row .btns { display: flex; gap: 6px; margin-left: auto; }
+#radio-msg { font-size: 11px; padding: 0 10px 5px; min-height: 1.4em; color: #8888aa; }
+#radio-msg.ok { color: #66dd66; } #radio-msg.err { color: #ee6666; } #radio-msg.busy { color: #ddaa44; }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #cccc00; }
+.dot.active { background: #44ee44; box-shadow: 0 0 6px #44ee44; }
+.dot.inactive { background: #444466; }
+.dot.failed { background: #ee4444; box-shadow: 0 0 6px #ee4444; }
+.svc-row { display: flex; align-items: center; gap: 8px; padding: 3px 10px; border-bottom: 1px solid #181a24; flex-wrap: wrap; }
+.svc-label { flex: 1; min-width: 150px; }
+.svc-ver { font-size: 11px; color: #66dd66; white-space: nowrap; }
+.svc-state { width: 76px; font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: #8888aa; }
+.svc-btns { display: flex; gap: 5px; }
+.pane button { font-family: monospace; font-size: 11px; letter-spacing: 1px; padding: 2px 9px; border-radius: 3px; cursor: pointer; }
+.b-start { border: 1px solid #2a6a2a; background: #0a1a0a; color: #66ee66; }
+.b-stop { border: 1px solid #6a2a2a; background: #1a0a0a; color: #ee6666; }
+.b-restart { border: 1px solid #664400; background: #1a1000; color: #ddaa44; }
+.b-apply { border: 1px solid #2a4a8a; background: #0e1630; color: #88aaff; }
+.b-clear { border: 1px solid #6a2a6a; background: #1a0a1a; color: #ee88ee; }
+.pane button:disabled { opacity: .3; cursor: default; }
+.protected { font-size: 10px; color: #555577; }
+#sys-row { display: flex; gap: 8px; padding: 6px 10px; align-items: center; flex-wrap: wrap; }
+#sys-msg { font-size: 11px; color: #ddaa44; }
 </style>
 </head>
 <body>
@@ -630,6 +707,31 @@ html, body { background: #0a0a0a; width: 100%; height: 100%; overflow: hidden; f
       </div>
       <div id="noise-chart-container">
         <canvas id="noiseChart"></canvas>
+      </div>
+    </div>
+    <div class="pane" id="radio-pane">
+      <div class="pane-title">Radio <span class="right" id="radio-now">&mdash;</span></div>
+      <div id="radio-row">
+        <label>Preset <select id="r-preset"></select></label>
+        <label>Freq <input id="r-freq" type="number" step="0.001" min="869.400" max="869.650"> MHz</label>
+        <label>BW <select id="r-bw"></select></label>
+        <label>SF <select id="r-sf"></select></label>
+        <label>CR <select id="r-cr"></select></label>
+        <span class="btns">
+          <button class="b-apply" id="r-apply" onclick="radioApply()">Apply</button>
+          <button class="b-restart" id="r-undo" onclick="radioUndo()" disabled>&#8630; Undo last</button>
+        </span>
+      </div>
+      <div id="radio-msg">869.400&ndash;869.650 MHz only. txpower stays as set. Apply restarts rnsd (chat + map back in ~30 s).</div>
+    </div>
+    <div class="pane" id="svc-pane">
+      <div class="pane-title">Services <span class="right" id="tick"></span></div>
+      <div id="svc-list"><div class="svc-row" style="color:#555577">Loading&hellip;</div></div>
+      <div id="sys-row">
+        <button class="b-clear" onclick="clearAnnounces()">&#10006; Clear announce lists</button>
+        <button class="b-restart" onclick="sysAction('reboot')">&#8635; Restart Pi</button>
+        <button class="b-stop" onclick="sysAction('shutdown')">&#9211; Power off Pi</button>
+        <span id="sys-msg"></span>
       </div>
     </div>
   </div>
@@ -687,6 +789,219 @@ function connectNoise() {
     };
 }
 connectNoise();
+
+/* -- Radio + Services panes: API on port 80 (landing-server.py) ------------ */
+var API = 'http://' + wsHost + '/api/';
+function apiGet(p)  { return fetch(API + p, { cache: 'no-store' }).then(function (r) { return r.json(); }); }
+function apiPost(p, body) {   // text/plain = no CORS preflight
+    return fetch(API + p, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+                            body: body ? JSON.stringify(body) : '' }).then(function (r) { return r.json(); });
+}
+
+var LABELS = { start: '&#9654; Start', stop: '&#9646;&#9646; Stop', restart: '&#8635; Restart' };
+var lastStatus = {};
+var FRAME_OF = { 'rns-web': ['rns-frame'], 'rns-map': ['map-frame'], 'sdr-ws': ['sdr-frame'], 'rnsd': ['rns-frame', 'map-frame'] };
+function kind(s) { return (s === 'active' || s === 'inactive' || s === 'failed') ? s : 'unknown'; }
+function reloadFrames(ids, ms) {
+    setTimeout(function () { ids.forEach(function (id) { var f = document.getElementById(id); f.src = f.src; }); }, ms);
+}
+
+function renderServices(list) {
+    var box = document.getElementById('svc-list');
+    if (!box.dataset.built) {
+        box.innerHTML = '';
+        list.forEach(function (s) {
+            var row = document.createElement('div');
+            row.className = 'svc-row'; row.id = 'svc-' + s.name;
+            var btns = s.actions.length ? s.actions.map(function (a) {
+                return '<button class="b-' + a + '" data-a="' + a + '" onclick="svcAction(\'' + s.name + '\',\'' + a + '\')">' + LABELS[a] + '</button>';
+            }).join('') : '<span class="protected">protected</span>';
+            row.innerHTML = '<span class="dot"></span><span class="svc-label">' + s.label + '</span>' +
+                            '<span class="svc-ver"></span><span class="svc-state"></span><span class="svc-btns">' + btns + '</span>';
+            box.appendChild(row);
+        });
+        box.dataset.built = '1';
+    }
+    list.forEach(function (s) {
+        updateRow(s.name, s.status);
+        if ('version' in s) {
+            var el = document.querySelector('#svc-' + s.name + ' .svc-ver');
+            el.textContent = s.version ? 'v' + s.version : '';
+            el.title = s.version ? 'Version of the rnsd that runs now (from its own start-up log line)' : '';
+        }
+    });
+}
+
+function updateRow(name, status) {
+    var row = document.getElementById('svc-' + name);
+    if (!row) return;
+    row.querySelector('.dot').className = 'dot ' + kind(status);
+    row.querySelector('.svc-state').textContent = status;
+    row.querySelectorAll('button[data-a]').forEach(function (b) {
+        var a = b.getAttribute('data-a');
+        if (a === 'start') b.disabled = (status === 'active');
+        if (a === 'stop')  b.disabled = (status !== 'active');
+    });
+    var prev = lastStatus[name];   // came back up: reload the panes it feeds
+    if (FRAME_OF[name] && prev && prev !== 'active' && status === 'active') reloadFrames(FRAME_OF[name], 4000);
+    lastStatus[name] = status;
+}
+
+function loadServices() { apiGet('services').then(renderServices).catch(function () {}); }
+
+function svcAction(name, action) {
+    updateRow(name, action === 'stop' ? 'deactivating' : 'activating');
+    apiPost('service/' + name + '/' + action)
+        .then(function (d) { if (!d.ok) alert('Error: ' + d.message); setTimeout(loadServices, 800); })
+        .catch(function (e) { alert('Request failed: ' + e); });
+}
+
+function sysMsg(t) { document.getElementById('sys-msg').textContent = t; }
+
+function sysAction(what) {
+    var q = what === 'reboot' ? 'Restart raspi20?'
+        : 'Power OFF raspi20?\n\nIt stays off until its power is cycled.';
+    if (!confirm(q)) return;
+    apiPost(what).then(function (d) { sysMsg(d.message); }).catch(function (e) { sysMsg('Request failed: ' + e); });
+}
+
+function clearAnnounces() {
+    if (!confirm('Clear the announce lists?\n\n' +
+                 '- chat: the whole Announces list, chat partners too (messages stay saved)\n' +
+                 '- map: all nodes (dots) and the Live Announces feed\n\n' +
+                 'They build up again as new announces are heard. Messages are kept.')) return;
+    sysMsg('Clearing\u2026');
+    apiPost('clear-announces').then(function (d) { sysMsg((d.ok ? 'Cleared: ' : 'Partly done: ') + d.message); })
+        .catch(function (e) { sysMsg('Request failed: ' + e); });
+}
+
+var cd = 5;
+setInterval(function () {
+    cd--;
+    document.getElementById('tick').textContent = 'refresh in ' + cd + 's';
+    if (cd <= 0) { cd = 5; loadServices(); if (!radioBusy) loadRadio(); }
+}, 1000);
+loadServices();
+
+var radio = null, radioBuilt = false, radioDirty = false, radioBusy = false;
+function fmtBw(b)  { return (b / 1000) + ' kHz'; }
+function fmtSet(r) { return (r.frequency / 1e6).toFixed(3) + ' MHz \u00b7 ' + fmtBw(r.bandwidth) +
+                            ' \u00b7 SF' + r.spreadingfactor + ' \u00b7 CR' + r.codingrate; }
+function kbps(r)   { var sf = r.spreadingfactor, cr = r.codingrate, bw = r.bandwidth;
+                     return (sf * ((4 / cr) / (Math.pow(2, sf) / (bw / 1000))) * 1000 / 1000).toFixed(2) + ' kbps'; }
+function same(a, b) { return a && b && a.frequency === b.frequency && a.bandwidth === b.bandwidth &&
+                      a.spreadingfactor === b.spreadingfactor && a.codingrate === b.codingrate; }
+function opt(sel, v, t) { var o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); }
+function fieldsValue() {
+    return { frequency: Math.round(parseFloat(document.getElementById('r-freq').value) * 1e6),
+             bandwidth: parseInt(document.getElementById('r-bw').value, 10),
+             spreadingfactor: parseInt(document.getElementById('r-sf').value, 10),
+             codingrate: parseInt(document.getElementById('r-cr').value, 10) };
+}
+function setFields(r) {
+    document.getElementById('r-freq').value = (r.frequency / 1e6).toFixed(3);
+    document.getElementById('r-bw').value = r.bandwidth;
+    document.getElementById('r-sf').value = r.spreadingfactor;
+    document.getElementById('r-cr').value = r.codingrate;
+    matchPreset();
+}
+function matchPreset() {
+    var v = fieldsValue(), sel = document.getElementById('r-preset'), idx = 'custom';
+    radio.presets.forEach(function (p, i) { if (same(p, v)) idx = String(i); });
+    sel.value = idx;
+}
+function radioMsg(text, cls) { var m = document.getElementById('radio-msg'); m.textContent = text; m.className = cls || ''; }
+function buildRadio() {
+    var p = document.getElementById('r-preset');
+    radio.presets.forEach(function (x, i) { opt(p, i, x.name); });
+    opt(p, 'custom', 'Custom');
+    radio.bandwidths.forEach(function (b) { opt(document.getElementById('r-bw'), b, fmtBw(b)); });
+    radio.sfs.forEach(function (x) { opt(document.getElementById('r-sf'), x, x); });
+    radio.crs.forEach(function (x) { opt(document.getElementById('r-cr'), x, '4/' + x); });
+    p.onchange = function () {
+        if (p.value === 'custom') return;
+        setFields(radio.presets[parseInt(p.value, 10)]); radioDirty = true;
+    };
+    ['r-freq', 'r-bw', 'r-sf', 'r-cr'].forEach(function (id) {
+        document.getElementById(id).addEventListener('input', function () { radioDirty = true; matchPreset(); });
+    });
+    radioBuilt = true;
+}
+function liveState(d) {
+    var l = d.live || {};
+    if (!l.rnsd) return { cls: 'off', text: 'rnsd stopped' };
+    if (l.up !== true) return { cls: 'off', text: 'RNode not up' };
+    if (l.bitrate && Math.abs(l.bitrate - d.config_bitrate) > 1) return { cls: 'off', text: 'running settings differ: restart rnsd' };
+    return { cls: 'on', text: 'on air' };
+}
+function showRadio(d) {
+    radio = d;
+    if (!radioBuilt) buildRadio();
+    if (!radioDirty) setFields(d.config);
+    var st = liveState(d);
+    document.getElementById('radio-now').innerHTML = fmtSet(d.config) + ' \u00b7 ' + kbps(d.config) +
+        ' \u00b7 <span class="' + st.cls + '">' + st.text + '</span>';
+    var u = document.getElementById('r-undo');
+    u.disabled = !d.undo || radioBusy;
+    u.title = d.undo ? 'Back to ' + fmtSet(d.undo) : 'Nothing to undo';
+    document.getElementById('r-apply').disabled = radioBusy;
+}
+function loadRadio() {
+    return apiGet('radio').then(function (d) { if (d.ok) showRadio(d); return d; }).catch(function () {});
+}
+function radioCheck(v) {
+    var lo = radio.band[0], hi = radio.band[1];
+    if (!(v.frequency > 0)) return 'Enter a frequency in MHz.';
+    if (v.frequency - v.bandwidth / 2 < lo || v.frequency + v.bandwidth / 2 > hi)
+        return 'At ' + fmtBw(v.bandwidth) + ' the centre must be ' + ((lo + v.bandwidth / 2) / 1e6).toFixed(4) +
+               ' to ' + ((hi - v.bandwidth / 2) / 1e6).toFixed(4) + ' MHz (869.400\u2013869.650 MHz band).';
+    if (same(v, radio.config)) return 'These are the settings already in use.';
+    return null;
+}
+function radioSend(path, body, label) {
+    radioBusy = true; showRadio(radio);
+    radioMsg(label + ': writing config, restarting rnsd\u2026', 'busy');
+    apiPost(path, body).then(function (d) {
+            if (!d.ok) { radioBusy = false; radioMsg(d.message, 'err'); loadRadio(); return; }
+            radioDirty = false;
+            waitUp(d.config, Date.now());
+        })
+        .catch(function (e) { radioBusy = false; radioMsg('Request failed: ' + e, 'err'); });
+}
+function waitUp(want, t0) {
+    loadRadio().then(function (d) {
+        var secs = Math.round((Date.now() - t0) / 1000);
+        if (d && d.ok && same(d.config, want) && liveState(d).cls === 'on') {
+            radioBusy = false; showRadio(d);
+            radioMsg('RNode up on ' + fmtSet(want) + ' (' + kbps(want) + ') after ' + secs + ' s.', 'ok');
+            reloadFrames(['rns-frame', 'map-frame'], 3000);   // restarted with rnsd
+            loadServices();
+            return;
+        }
+        if (secs >= 60) {
+            radioBusy = false; if (d && d.ok) showRadio(d);
+            radioMsg('RNode is not up on the new settings after 60 s. Press \u21b6 Undo last to go back.', 'err');
+            return;
+        }
+        radioMsg('Restarting rnsd\u2026 waiting for the RNode (' + secs + ' s)', 'busy');
+        setTimeout(function () { waitUp(want, t0); }, 2000);
+    });
+}
+function radioApply() {
+    if (!radio || radioBusy) return;
+    var v = fieldsValue(), err = radioCheck(v);
+    if (err) { radioMsg(err, 'err'); return; }
+    if (!confirm('Change the radio to\n\n' + fmtSet(v) + '  (' + kbps(v) + ')\n\n' +
+                 'rnsd restarts; chat and map are back in about 30 s.\n' +
+                 'raspi20 then only hears nodes on these same settings.')) return;
+    radioSend('radio', v, 'Apply');
+}
+function radioUndo() {
+    if (!radio || !radio.undo || radioBusy) return;
+    if (!confirm('Go back to\n\n' + fmtSet(radio.undo) + '  (' + kbps(radio.undo) + ')\n\nrnsd restarts.')) return;
+    radioSend('radio/undo', null, 'Undo');
+}
+loadRadio();
 
 // Vertical divider drag
 var divider   = document.getElementById('divider');
