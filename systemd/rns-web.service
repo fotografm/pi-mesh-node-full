@@ -1,6 +1,8 @@
 [Unit]
 Description=RNS Web Bridge (LXMF + Announces)
 After=network.target rnsd.service
+# restarted/stopped with rnsd (radio change); started again with it
+PartOf=rnsd.service
 Wants=rnsd.service
 
 [Service]
@@ -12,4 +14,4 @@ Restart=on-failure
 RestartSec=10
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target rnsd.service

@@ -253,6 +253,11 @@ ls -lh ~/xterm* ~/addon*
 echo "user ALL=(ALL) NOPASSWD: /sbin/shutdown" | sudo tee /etc/sudoers.d/sdr-shutdown
 sudo chmod 440 /etc/sudoers.d/sdr-shutdown
 
+# The Radio/Services panes on the combined page (landing-server.py) also run
+# `sudo -n systemctl ...` and `sudo -n journalctl ...` as user. Raspberry Pi
+# OS gives the first user passwordless sudo (/etc/sudoers.d/010_pi-nopasswd),
+# which covers this. Without it those buttons answer with a sudo error.
+
 # ===========================================================================
 # SECTION 12 — PI: systemd services
 # ===========================================================================
@@ -266,7 +271,13 @@ After=network.target
 [Service]
 Type=simple
 User=user
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/home/user/rns-web-venv/bin/rnsd
+# rns-web polls rnstatus every second. An rnstatus that runs while rnsd starts
+# briefly becomes the shared instance itself; rnsd then attaches to it as a
+# client and never opens the radio. So wait until rnsd OWNS @rns/default,
+# else fail -> restart. (Same as ct155/ct168.) Clients start after this.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 30); do ss -xlpn | grep "@rns/default " | grep -q "pid=$MAINPID," && exit 0; sleep 1; done; echo "rnsd is not the shared instance"; exit 1'
 Restart=on-failure
 RestartSec=5
 
@@ -279,17 +290,20 @@ sudo tee /etc/systemd/system/rns-web.service << 'EOF'
 [Unit]
 Description=RNS Web Bridge (LXMF + Announces)
 After=network.target rnsd.service
+# restarted/stopped with rnsd (radio change); started again with it
+PartOf=rnsd.service
+Wants=rnsd.service
 
 [Service]
 Type=simple
 User=user
-ExecStart=/home/user/rns-web-venv/bin/python3 /home/user/rns-web.py
 WorkingDirectory=/home/user
+ExecStart=/home/user/rns-web-venv/bin/python3 /home/user/rns-web.py
 Restart=on-failure
-RestartSec=5
+RestartSec=10
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target rnsd.service
 EOF
 
 # sdr-ws service

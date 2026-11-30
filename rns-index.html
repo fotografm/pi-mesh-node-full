@@ -86,7 +86,7 @@ body {
     overflow: hidden;
 }
 
-/* ── Single full-width panel: announces (top 3/4), messages (bottom 1/4) ─── */
+/* ── Single full-width panel: announces (top 60%), messages (bottom 40%) ─── */
 #announces-panel {
     flex: 1;
     min-width: 0;
@@ -197,7 +197,7 @@ body {
 
 /* ── Messages: under the announces list, above Announce Now ──────────────── */
 #messages-panel {
-    flex: 1;
+    flex: 2;
     min-height: 0;
     display: flex;
     flex-direction: column;
@@ -559,6 +559,20 @@ function handleAnnounce(a) {
     }
 }
 
+// "Clear announce lists" (button on :8084): empty the whole list, chat
+// partners too. rns-web remembers the time, so a reload stays empty.
+function handleAnnouncesCleared() {
+    announces = {};
+    conversations = {};
+    activePeer = null;
+    convTitle.innerHTML = '&#8212; select a node &#8212;';
+    composeInput.disabled = true;
+    sendBtn.disabled      = true;
+    composeInput.placeholder = 'Select a node first\u2026';
+    renderAnnounces();
+    renderMessages();
+}
+
 function handleConversations(list) {
     list.forEach(c => {
         if (!conversations[c.peer_hash]) conversations[c.peer_hash] = null;
@@ -581,8 +595,15 @@ function handleConversation(data) {
 
 function handleMessage(msg) {
     const h = msg.peer_hash;
-    if (!conversations[h]) conversations[h] = [];
-    conversations[h].push(msg);
+    if (!announces[h]) {
+        // not in the list (e.g. after "Clear announce lists"): add it now;
+        // conversation left unloaded so a click fetches the full history
+        announces[h] = { hash: h, name: msg.peer_name || shortHash(h), hops: -1, ts: msg.ts };
+        conversations[h] = null;
+        renderAnnounces();
+    } else if (conversations[h]) {
+        conversations[h].push(msg);
+    }
     if (msg.peer_name && announces[h]) announces[h].name = msg.peer_name;
     if (h === activePeer) {
         renderMessages();
@@ -633,6 +654,7 @@ function connect() {
             case 'identity':      handleIdentity(msg);                   break;
             case 'receipt':       updateReceiptInView(msg.msg_hash, msg.status); break;
             case 'announce_sent': onAnnounceSent();                      break;
+            case 'announces_cleared': handleAnnouncesCleared();          break;
         }
     };
 }

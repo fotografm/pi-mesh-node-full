@@ -371,8 +371,9 @@ function animPacket(fromX, fromY, toX, toY, color) {
     if (p < 1) {
       requestAnimationFrame(step);
     } else {
-      lines.forEach(l => lyrAnims.removeChild(l.e));
-      lyrAnims.removeChild(dot);
+      // a reset/redraw can have emptied the layer while this was in flight
+      lines.forEach(l => { if (l.e.parentNode) l.e.parentNode.removeChild(l.e); });
+      if (dot.parentNode) dot.parentNode.removeChild(dot);
       pulseAt(toX, toY, color);
       pulseAt(fromX, fromY, color);
     }
@@ -396,7 +397,7 @@ function pulseAt(x, y, color) {
     if (p < 1) {
       requestAnimationFrame(step);
     } else {
-      if (ring.parentNode) lyrAnims.removeChild(ring);
+      if (ring.parentNode) ring.parentNode.removeChild(ring);
     }
   })(t0);
 }

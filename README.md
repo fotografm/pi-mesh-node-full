@@ -8,7 +8,8 @@ A self-contained Reticulum/LXMF mesh node on a Raspberry Pi Zero 2W. It combines
 - a **noise-floor graph** from the RNode,
 - a **live node map**,
 - a **browser terminal** on the Pi,
-- a **landing page** with notes and shutdown/reboot buttons.
+- a **landing page** with notes and shutdown/reboot buttons,
+- **radio settings, service controls and a "clear announce lists" button** right on the combined page.
 
 Everything runs on the Zero 2W's single board with 425 MB of RAM, using under 20% CPU in normal use. The SDR server is a small static Rust binary, and the rest is plain Python and vanilla HTML/JavaScript, with no frameworks and no build step for the web pages.
 
@@ -40,7 +41,8 @@ Everything runs on the Zero 2W's single board with 425 MB of RAM, using under 20
       ▼
  ┌──────────────────────── Raspberry Pi Zero 2W ────────────────────────┐
  │                                                                      │
- │  landing-server.py  :80     landing page, notes, shutdown/reboot     │
+ │  landing-server.py  :80     landing page, notes, shutdown/reboot,    │
+ │                             API for the :8084 Radio/Services panes   │
  │                                                                      │
  │  sdr-ws (Rust)      :8080   waterfall page                           │
  │                     :8081   WebSocket: spectrum frames + settings    │
@@ -85,6 +87,19 @@ A desktop can keep its normal wired connection and join the hotspot with a USB W
 - **Quick notes:** a single plain-text notepad, saved in `~/notes.txt` (`GET`/`POST /notes`).
 - **Keep-style notes** (`notes.html`): multiple notes with search and highlighted matches, saved in `~/notes.json`. The REST API is `GET`/`POST /api/notes` and `PUT`/`DELETE /api/notes/<id>`.
 - **Reboot and Shut Down** buttons, each with a confirmation step (`POST /reboot`, `POST /shutdown`). After a shutdown, the Pi stays off until its power is cycled.
+- **The API behind the Radio and Services panes of the combined page (8084).** It lives here, not in rns-web.py, because this is the one process that a radio change doesn't restart. The 8084 page calls it cross-origin: every `/api/` reply has CORS headers, and the page posts as `text/plain` so the browser sends no preflight.
+
+  | Request | What it does |
+  |---|---|
+  | `GET /api/services` | Status of rnsd, rns-web, rns-map, sdr-ws and landing, plus the version of the rnsd that is running (from its own start-up line in the journal) |
+  | `POST /api/service/<name>/<action>` | `start` = `enable --now`, `stop` = `disable --now` (stays off after a reboot), `restart`. Only the actions the page offers are allowed. |
+  | `GET /api/radio` | The four radio values in `~/.reticulum/config`, the presets, and the RNode state |
+  | `POST /api/radio` | New frequency / bandwidth / SF / CR: backs up the config, changes those four lines, restarts rnsd |
+  | `POST /api/radio/undo` | Back to the settings before the last Apply |
+  | `POST /api/clear-announces` | Calls rns-web's `POST :8082/clear-announces` and rns-map's `POST :8086/reset` |
+  | `POST /api/reboot`, `POST /api/shutdown` | The same as `/reboot` and `/shutdown`, for the 8084 page |
+
+  The service runs as `user` and uses `sudo -n` (passwordless sudo) for `systemctl`, `shutdown` and reading the rnsd journal. It doesn't run `rnstatus` itself: it reads the RNode state that rns-web writes to `/dev/shm/raspi20-rnode.json` once a second, and ignores readings older than 15 s or from before the last radio change.
 
 Port 80 is a privileged port. The service runs as `user`, so it needs `CAP_NET_BIND_SERVICE` (see [Installing](#installing)).
 
@@ -135,7 +150,14 @@ The radio settings must match the network you want to talk to. raspi20 uses the 
 | Coding rate | 5 |
 | TX power | 20 dBm |
 
-`reticulum/config.example` shows the layout of the config file. Put your own values in `~/.reticulum/config`, then restart `rnsd` and `rns-web`.
+`reticulum/config.example` shows the layout of the config file. Put your own values in `~/.reticulum/config`, then restart `rnsd`. The four LoRa values can also be changed from the **Radio** pane on the combined page (8084).
+
+`systemd/rnsd.service` has two additions:
+
+- **An owner check** (`ExecStartPost`). An `rnstatus` that runs while rnsd starts can briefly become the shared instance itself. rnsd then attaches to it as a client and never opens the radio. rns-web runs `rnstatus` every second, so this is a real risk. The check waits up to 30 s until rnsd itself owns the `@rns/default` socket; if it doesn't, the start fails and systemd tries again.
+- **`PYTHONUNBUFFERED=1`**, so rnsd's log lines (including `Started rnsd version …`) reach the journal straight away.
+
+`rns-web.service` and `rns-map.service` have `PartOf=rnsd.service` and `WantedBy=rnsd.service`. A restart of rnsd (for example after a radio change) restarts them too, after rnsd is up, and starting rnsd also starts them.
 
 ### LXMF chat and announces — rns-web.py, ports 8082/8083
 
@@ -143,19 +165,32 @@ A Python bridge between Reticulum/LXMF and the browser:
 
 - **LXMF identity:** created on first run in `~/lxmf-storage/identity`. This file *is* the node's address on the mesh. Back it up.
 - **Announces:** the node announces itself as `raspi20` every 15 minutes. The **📡 Announce Now** button sends one immediately.
-- **Announce list:** nearby nodes as they announce, with hop count and a marker for unread messages.
+- **Announce list:** nearby nodes as they announce, with hop count and a marker for unread messages. Chat partners from `messages.db` are listed too. The page splits the announce list and the messages 60 : 40 (`flex: 3` / `flex: 2` in `rns-index.html`).
+- **Clearing the list:** `POST :8082/clear-announces` (the **Clear announce lists** button on the combined page) forgets every announce and stores the time in `~/announces-cleared-at`. Chat partners are then listed only if they have a message newer than that, so a reload stays empty. The messages themselves stay in `messages.db`. A partner comes back in the list, with the whole history, when it announces or sends a message again. Open pages get an `announces_cleared` event and empty their list at once.
 - **Conversations:**
   - Send and receive LXMF messages. Delivery receipts update each message's status.
   - The history is kept in SQLite (`~/messages.db`), so it survives restarts.
   - **Hash deduplication:** MeshChat nodes can appear under several LXMF addresses, and these are merged into one conversation.
   - **Name sanitisation:** garbage bytes in announced display names are stripped before display.
-- **Noise floor:** once a second, `rnstatus` is queried for the RNode's noise-floor reading. The result is pushed to the browser as a `noise_sample` event.
+- **Noise floor:** once a second, `rnstatus -j` is queried for the RNode's noise-floor reading. The result is pushed to the browser as a `noise_sample` event. The same query also writes the RNode state (up, bitrate, noise, time) to `/dev/shm/raspi20-rnode.json` for the landing server's Radio pane.
 
-The WebSocket on 8083 carries live events: announces, messages, receipts and noise samples. It also takes commands: get announces, get conversations, get one conversation, send a message, announce, and get identity.
+The WebSocket on 8083 carries live events: announces, messages, receipts, noise samples and "announce list cleared". It also takes commands: get announces, get conversations, get one conversation, send a message, announce, and get identity.
 
 ### Combined view — port 8084
 
-A single page for a laptop screen. On the left are the SDR waterfall and the node map, and on the right are LXMF chat and a **5-minute RNode noise-floor graph** (Chart.js). The noise graph sits right next to the waterfall, so you can tell whether a rise in the RNode's noise floor matches something visible on the waterfall.
+A single page for a laptop screen. On the left are the SDR waterfall and the node map. On the right, from top to bottom:
+
+- **LXMF chat** (the 8082 page in a frame),
+- a **5-minute RNode noise-floor graph** (Chart.js, 95 px high). It sits next to the waterfall, so you can tell whether a rise in the RNode's noise floor matches something visible on the waterfall.
+- **Radio:** the frequency, bandwidth, spreading factor and coding rate in use, the on-air bitrate, and whether the RNode is up on them. Presets: NL / Munich (869.463 / 125 kHz / SF8 / CR5), MUC 1 (869.475 / 125 / SF7 / CR5) and Old 869.525 (250 kHz / SF10), or Custom.
+  - Only 869.400–869.650 MHz is accepted, with the whole channel inside it; both the page and the server check. TX power isn't on the pane and stays as set in the config.
+  - **Apply** backs up `~/.reticulum/config` to `~/.reticulum/radio-backups/` (the last 10 are kept), changes the four lines, and restarts rnsd (chat and map restart with it). The page waits up to 60 s for the RNode to come up on the new settings.
+  - **Undo last** goes back to the settings before the last Apply. Each Undo uses up one backup. Nothing is undone automatically.
+- **Services:** status dots, state and buttons for rnsd, rns-web, rns-map, sdr-ws and landing. Stop also disables the service. rnsd and rns-web have only **Restart**, because rns-web serves this page itself and stopping rnsd stops rns-web too. The landing service is protected. A frame whose service comes back up is reloaded by itself.
+- **Clear announce lists:** after a confirmation, empties the chat announce list (chat partners included) and resets the node map (all dots and the Live Announces feed). Both build up again from new announces; messages are kept.
+- **Restart Pi** and **Power off Pi**, each with a confirmation.
+
+The panes refresh every 5 s. They talk to the landing server on port 80 (see [Landing page](#landing-page--port-80)).
 
 ### Terminal — ports 8085/8087
 
@@ -208,10 +243,10 @@ A live "dartboard" map of the Reticulum network as seen from this node. It uses 
 | `call.audio` | audio-call nodes |
 
 - Nodes and per-minute activity counts are stored in SQLite (`~/rns-map/nodes.db`), with 24 hours of history (`GET /activity`).
-- `POST /reset` clears the map.
+- `POST /reset` clears the map: the nodes table, the dots and the Live Announces feed, on every open map page. The **Clear announce lists** button on the combined page calls it.
 - It uses aiohttp for HTTP and WebSocket.
 
-> On raspi20 the map is currently **disabled** (`systemctl disable --now rns-map`), as a test while a memory-related hang is investigated. It's the largest Python process (about 35 MB). Everything else works without it. `sudo systemctl enable --now rns-map` brings it back.
+> The map is the largest Python process (about 35 MB). Everything else works without it, so on a Pi that runs short of memory it can be turned off with `sudo systemctl disable --now rns-map` (or **Stop** on the combined page).
 
 ---
 
@@ -233,12 +268,12 @@ A live "dartboard" map of the Reticulum network as seen from this node. It uses 
 
 | Port | Protocol | Service | What it is |
 |---|---|---|---|
-| 80 | HTTP | landing-server.py | Landing page, notes, reboot/shutdown |
+| 80 | HTTP | landing-server.py | Landing page, notes, reboot/shutdown, `/api/` for the 8084 panes |
 | 8080 | HTTP | sdr-ws | Waterfall page |
 | 8081 | WebSocket | sdr-ws | Binary spectrum frames + JSON settings |
-| 8082 | HTTP | rns-web.py | LXMF/announces page, xterm.js files |
+| 8082 | HTTP | rns-web.py | LXMF/announces page, xterm.js files, `POST /clear-announces` |
 | 8083 | WebSocket | rns-web.py | Live LXMF events + noise samples |
-| 8084 | HTTP | rns-web.py | Combined page |
+| 8084 | HTTP | rns-web.py | Combined page (its Radio/Services panes call port 80) |
 | 8085 | WebSocket | rns-web.py | PTY terminal |
 | 8086 | HTTP + WS | rns_map.py | Node map (optional) |
 | 8087 | HTTP | rns-web.py | Full-page terminal |
@@ -268,7 +303,7 @@ A live "dartboard" map of the Reticulum network as seen from this node. It uses 
 | `profiles.json` | Example SDR presets |
 | `rns-web.py` | LXMF/announces/noise/terminal/combined-page server |
 | `rns-index.html` | LXMF chat and announces page |
-| `landing-server.py`, `landing.html` | Port 80 landing page and its server |
+| `landing-server.py`, `landing.html` | Port 80 landing page and its server, plus the API for the combined page's Radio and Services panes |
 | `notes.html` | Keep-style notes app |
 | `textsize.js`, `textsize-inline.py`, `rnsmap-zoomfix.js` | Page size control (see [Page size control](#page-size-control--every-page)); copy `textsize.js` to `~/` on the Pi |
 | `rns-map/` | Node map: `rns_map.py`, its page in `static/`, `rns-map.service` |
@@ -328,7 +363,10 @@ A live "dartboard" map of the Reticulum network as seen from this node. It uses 
 | Waterfall page look or controls | `sdr-index.html` → `src/index.html` | Rebuild sdr-ws |
 | FFT size, averaging, number of bins | `FFT_SIZE`, `FFT_AVERAGES`, `OUTPUT_BINS` in `main.rs` | Rebuild. The page also has `OUTPUT_BINS = 1024`, so change both. |
 | SDR frequency, gain, scales | The ⚙ panel on the waterfall page, saved as presets in `~/profiles.json` | Nothing |
-| LoRa radio settings | `~/.reticulum/config` | `sudo systemctl restart rnsd rns-web` |
+| LoRa radio settings | The **Radio** pane on the combined page, or `~/.reticulum/config` by hand | Pane: nothing. By hand: `sudo systemctl restart rnsd` (rns-web and rns-map follow) |
+| Radio presets, allowed band | `PRESETS`, `BAND_LO`, `BAND_HI` in `landing-server.py` | `sudo systemctl restart landing` |
+| Services on the combined page | `SERVICES` in `landing-server.py` | `sudo systemctl restart landing` |
+| Combined page layout | `COMBINED_HTML` in `rns-web.py` (an `rb"""` string: ASCII only, write `\u2026` etc. in JavaScript) | `sudo systemctl restart rns-web` |
 | Node name, announce interval | `DISPLAY_NAME`, `ANNOUNCE_INTERVAL` in `rns-web.py` | `sudo systemctl restart rns-web` |
 | Landing page buttons | `landing.html` | Reload the page |
 | Page size control | `textsize.js`, then `./textsize-inline.py` | Copy `textsize.js` to `~/` and `rns-map/static/index.html` to `~/rns-map/static/`; rebuild sdr-ws |
@@ -367,6 +405,8 @@ sudo apt-get $P update
 sudo apt-get $P full-upgrade
 ```
 `ssh -R 1080` with no target turns the SSH connection into a SOCKS proxy that the Pi can use. It stops when you close the session, and no routing or firewall changes are needed.
+
+**Going back after a radio change.** Press **Undo last** on the combined page. By hand: the copies from before each Apply are in `~/.reticulum/radio-backups/config.<date-time>`. Copy one over `~/.reticulum/config` and `sudo systemctl restart rnsd`.
 
 **Backups.** Back up settings, not the whole SD card:
 - `~/lxmf-storage/`, `~/.reticulum/config`, `~/messages.db`, `~/profiles.json`, `~/notes.json`, `~/notes.txt`
@@ -416,6 +456,9 @@ A press of a Shutdown button isn't a crash. It shows in the previous boot's jour
 | A desktop keeps showing "connection failed" | Same as above. The desktop retries every ~25 s while the Pi isn't answering. |
 | The landing page (port 80) doesn't load, but other ports do | The landing service lost its permission to use port 80. Add the `AmbientCapabilities=CAP_NET_BIND_SERVICE` override (see [Installing](#installing)). |
 | The waterfall is blank or frozen | Check `journalctl -u sdr-ws`. Look for "Failed to open" (dongle missing, or held by the kernel DVB driver: check the blacklist) or a "Read error" (USB problem). `sudo systemctl restart sdr-ws`. |
+| The Radio pane says "RNode not up" after Apply | The settings aren't valid for the RNode, or it was unplugged. Press **Undo last**. Check `journalctl -u rnsd`. |
+| The Radio and Services panes stay empty | The landing service (port 80) isn't running: `sudo systemctl restart landing`. |
+| rnsd keeps restarting with "rnsd is not the shared instance" | Something else holds the `@rns/default` socket: `ss -xlpn \| grep rns/default`. Stop that program; rnsd then starts normally. |
 | No announces and no messages | Run `~/rns-web-venv/bin/rnstatus`. Check that the RNode interface is up and the radio settings match your network. Restart `rnsd`, then `rns-web`. |
 | "Terminal in use elsewhere" | Another browser tab has the terminal open. Only one session at a time is allowed. Close the other one. |
 | An edit to `sdr-index.html` on the Pi has no effect | The page is built into the binary. Rebuild on the desktop. |
@@ -429,7 +472,7 @@ This is built for a private, isolated hotspot, and **the hotspot password is the
 
 - No page requires a login.
 - Anyone who joins the Wi-Fi can open the **terminal**, and get a shell as `user` (who has sudo).
-- Anyone who joins can also **shut down or reboot** the Pi.
+- Anyone who joins can also **shut down or reboot** the Pi, **change the radio settings**, stop services, and clear the announce lists.
 
 Use a strong WPA2 password, and don't connect the Pi to a network you don't control. If it ever needs to be on a shared network, put authentication in front of the web services, or turn off the terminal and the shutdown endpoints first.
 

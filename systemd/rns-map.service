@@ -1,6 +1,8 @@
 [Unit]
 Description=RNS Live Network Map
 After=network.target rnsd.service
+# restarted/stopped with rnsd (radio change); started again with it
+PartOf=rnsd.service
 
 [Service]
 Type=simple
@@ -14,4 +16,4 @@ StandardError=journal
 SyslogIdentifier=rns-map
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target rnsd.service
