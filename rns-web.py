@@ -90,17 +90,52 @@ def sanitise_name(raw: str, fallback: str) -> str:
 _canonical_hash: dict = {}
 _canonical_lock = threading.Lock()
 
-def canonical_peer_hash(peer_hash: str, peer_name: str) -> str:
+def _is_lxmf_delivery(hash_hex: str) -> bool:
+    """True if hash_hex is the lxmf.delivery destination of a known identity."""
+    try:
+        h = bytes.fromhex(hash_hex)
+        ident = RNS.Identity.recall(h)
+        return ident is not None and RNS.Destination.hash(ident, "lxmf", "delivery") == h
+    except Exception:
+        return False
+
+def canonical_peer_hash(peer_hash: str, peer_name: str, is_lxmf: bool = False) -> str:
+    """One list entry per display name. An lxmf.delivery hash always wins over
+    another destination type with the same name (e.g. a NomadNet node), so chat
+    and Ping use the LXMF address whichever announce arrived first."""
     if not peer_name:
         return peer_hash
+    replaced = None
     with _canonical_lock:
         if peer_name not in _canonical_hash:
             _canonical_hash[peer_name] = peer_hash
             log.info("Canonical hash for '%s' → %s", peer_name, peer_hash[:12])
+        elif (is_lxmf and _canonical_hash[peer_name] != peer_hash
+              and not _is_lxmf_delivery(_canonical_hash[peer_name])):
+            replaced = _canonical_hash[peer_name]
+            _canonical_hash[peer_name] = peer_hash
+            log.info("Canonical hash for '%s' → %s (LXMF replaces %s)",
+                     peer_name, peer_hash[:12], replaced[:12])
         canon = _canonical_hash[peer_name]
+    if replaced:
+        _rehome_peer(replaced, canon)
     if canon != peer_hash:
         log.info("Dedup: %s → %s (%s)", peer_hash[:12], canon[:12], peer_name)
     return canon
+
+def _rehome_peer(old: str, new: str):
+    """Move a peer's list entry + stored messages from old to new hash."""
+    try:
+        with _announces_lock:
+            _announces.pop(old, None)
+        conn = db_connect()
+        n = conn.execute("UPDATE messages SET peer_hash=? WHERE peer_hash=?", (new, old)).rowcount
+        conn.commit(); conn.close()
+        if n:
+            log.info("Moved %d stored messages %s → %s", n, old[:12], new[:12])
+        _broadcast_from_thread({"type": "announce_remove", "hash": old, "new_hash": new})
+    except Exception as e:
+        log.warning("rehome %s → %s failed: %s", old[:12], new[:12], e)
 
 # ── SQLite helpers ────────────────────────────────────────────────────────────
 
@@ -315,24 +350,44 @@ class AnnounceHandler:
         hash_hex  = destination_hash.hex()
         disp_name = ""
 
+        # Only destinations chat/Ping can use go into the list. MeshChat also
+        # announces call.audio under the same name; listing that hash made
+        # Ping say "unknown destination type" (and chat go to the wrong place).
+        kind = None
+        for aspects in PING_ASPECTS:
+            if RNS.Destination.hash(announced_identity, *aspects) == destination_hash:
+                kind = ".".join(aspects)
+                break
+        if kind is None:
+            log.debug("Announce ignored (not LXMF/NomadNet): %s", hash_hex[:12])
+            return
+
         try:
             if app_data:
                 try:
                     import msgpack
-                    decoded = msgpack.unpackb(app_data)
-                    if isinstance(decoded, list) and len(decoded) > 0:
-                        disp_name = decoded[0].decode("utf-8", errors="replace")
-                    elif isinstance(decoded, bytes):
-                        disp_name = decoded.decode("utf-8", errors="replace")
+                    # LXMF sends a msgpack list [name, stamp_cost, ...]; NomadNet
+                    # nodes and old LXMF send the name as plain UTF-8 text.
+                    # Only a fixarray first byte (0x90-0x9f, never valid at the
+                    # start of UTF-8 text) means msgpack. Without this check a
+                    # text name was misread, e.g. "Ding…" became the number 68
+                    # ("D" = 0x44). Read only the first object: LXMF >= 1.3
+                    # appends extra data after the list.
+                    if 0x90 <= app_data[0] <= 0x9f:
+                        _up = msgpack.Unpacker()
+                        _up.feed(app_data)
+                        decoded = next(_up)
+                        v = decoded[0] if isinstance(decoded, list) and decoded else None
+                        disp_name = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v or "")
                     else:
-                        disp_name = str(decoded)
+                        disp_name = app_data.decode("utf-8", errors="replace")
                 except Exception:
                     disp_name = app_data.decode("utf-8", errors="replace")
         except Exception:
             pass
 
         disp_name = sanitise_name(disp_name, hash_hex[:12] + "…")
-        canon = canonical_peer_hash(hash_hex, disp_name)
+        canon = canonical_peer_hash(hash_hex, disp_name, is_lxmf=(kind == "lxmf.delivery"))
 
         raw_hops = RNS.Transport.hops_to(destination_hash)
         hops = raw_hops if (raw_hops is not None and 0 <= raw_hops <= 32) else -1
@@ -376,7 +431,7 @@ def lxmf_delivery(message: LXMF.LXMessage):
                         peer_name = name
                         break
 
-        canon_hash = canonical_peer_hash(raw_hash, peer_name)
+        canon_hash = canonical_peer_hash(raw_hash, peer_name, is_lxmf=True)
 
         title   = message.title.decode("utf-8", errors="replace") if message.title else ""
         content = message.content.decode("utf-8", errors="replace") if message.content else ""
@@ -534,6 +589,14 @@ def ping_node(dest_hex: str, status) -> dict:
             destination, kind = d, ".".join(aspects)
             break
     if destination is None:
+        # Safety net: some other destination of a known node was selected
+        # (e.g. MeshChat's call.audio). Ping the same identity's LXMF address.
+        alt = RNS.Destination.hash(identity, "lxmf", "delivery")
+        if alt != dest_hash:
+            status("Selected hash is not LXMF/NomadNet: pinging the same node's LXMF address <%s>" % alt.hex())
+            result = ping_node(alt.hex(), status)
+            result["pinged_instead"] = alt.hex()
+            return result
         return {"ok": False, "error": "unknown destination type (not LXMF or NomadNet)"}
 
     hops = RNS.Transport.hops_to(dest_hash)

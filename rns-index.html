@@ -310,11 +310,13 @@ body {
 /* ── Ping button + popup ─────────────────────────────────────────────────── */
 #conv-right { display: flex; align-items: center; gap: 10px; }
 #ping-btn {
-    font-family: monospace; font-size: 10px; letter-spacing: 0.06em;
-    padding: 2px 8px; border-radius: 3px; cursor: pointer;
-    border: 1px solid #2a4a8a; background: #0e1630; color: var(--blue);
+    font-family: monospace; font-size: 15px; font-weight: bold; letter-spacing: 0.08em;
+    padding: 5px 18px; border-radius: 4px; cursor: pointer;
+    border: 2px solid #66dd66; background: #123312; color: #66dd66;
+    box-shadow: 0 0 8px rgba(102,221,102,.45);
 }
-#ping-btn:disabled { opacity: .3; cursor: default; }
+#ping-btn:hover:not(:disabled) { background: #1d4d1d; color: #8fff8f; box-shadow: 0 0 12px rgba(102,221,102,.7); }
+#ping-btn:disabled { opacity: .4; cursor: default; box-shadow: none; }
 #ping-overlay {
     position: fixed; inset: 0; background: rgba(0,0,0,.6);
     display: none; align-items: center; justify-content: center; z-index: 50;
@@ -588,6 +590,16 @@ function handleAnnounces(list) {
     renderAnnounces();
 }
 
+// Server switched a name's entry to its LXMF hash (e.g. away from MeshChat's
+// call.audio): drop the old row, follow the selection to the new hash.
+function handleAnnounceRemove(m) {
+    const old = announces[m.hash];
+    delete announces[m.hash];
+    if (activePeer === m.hash && m.new_hash)
+        selectPeer(m.new_hash, (announces[m.new_hash] || old || {}).name);
+    renderAnnounces();
+}
+
 function handleAnnounce(a) {
     const isNew = !announces[a.hash];
     announces[a.hash] = a;
@@ -711,6 +723,7 @@ function connect() {
             case 'ping_status':   handlePingStatus(msg);                 break;
             case 'ping_result':   handlePingResult(msg);                 break;
             case 'announces_cleared': handleAnnouncesCleared();          break;
+            case 'announce_remove':   handleAnnounceRemove(msg);         break;
         }
     };
 }
