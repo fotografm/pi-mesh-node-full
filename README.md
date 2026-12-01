@@ -172,6 +172,8 @@ A Python bridge between Reticulum/LXMF and the browser:
   - The history is kept in SQLite (`~/messages.db`), so it survives restarts.
   - **Hash deduplication:** MeshChat nodes can appear under several LXMF addresses, and these are merged into one conversation.
   - **Name sanitisation:** garbage bytes in announced display names are stripped before display.
+  - **Only chat-capable announces are listed** (`lxmf.delivery`, `lxmf.propagation`, `nomadnetwork.node`). MeshChat also announces `call.audio` under the same name; an `lxmf.delivery` hash now always wins the name-based dedup (the old entry and its stored messages move to it), so chat and Ping use the LXMF address. Ping falls back to the node's `lxmf.delivery` address if another type is selected.
+  - **Announce names:** LXMF sends a msgpack list `[name, stamp_cost, ...]` (LXMF ≥ 1.3: more items plus trailing data); NomadNet nodes and old LXMF send plain UTF-8. msgpack is used only when the first byte is a fixarray (0x90–0x9f, never valid at the start of UTF-8), and only its first object is read. Without the check a plain-text name was misread as a number: "Ding loramesh.org delivery stats" showed as "68" ("D" = 0x44 = msgpack 68).
 - **Ping:** the **📶 Ping** button in the Messages header (enabled once a node is selected) tests the selected node and shows the result in a popup. Reticulum has no ping that every node answers (`rnprobe` only works where probes are switched on), but every LXMF, NomadNet and propagation destination accepts a *link*. So a ping:
   1. finds a path, requesting one if none is known (waits up to 30 s), and recalls the node's identity,
   2. works out the destination type (`lxmf.delivery`, `lxmf.propagation` or `nomadnetwork.node`) from the hash,
@@ -467,6 +469,8 @@ A press of a Shutdown button isn't a crash. It shows in the previous boot's jour
 | The Radio pane says "RNode not up" after Apply | The settings aren't valid for the RNode, or it was unplugged. Press **Undo last**. Check `journalctl -u rnsd`. |
 | The Radio and Services panes stay empty | The landing service (port 80) isn't running: `sudo systemctl restart landing`. |
 | rnsd keeps restarting with "rnsd is not the shared instance" | Something else holds the `@rns/default` socket: `ss -xlpn \| grep rns/default`. Stop that program; rnsd then starts normally. |
+| A node's name is a number (e.g. "68") or the hash | rns-web older than 2026-12-01 misdecoded the announce name (plain text read as msgpack, or LXMF ≥ 1.3 trailing data). Update `rns-web.py`. |
+| Ping says "unknown destination type" | The list held a MeshChat `call.audio` hash instead of the LXMF one. Fixed 2026-12-01; with older code use Clear announce lists and wait for the next announce. |
 | Ping says "No reply" now and then | One lost packet on a busy channel is enough (every RNode is deaf while it transmits, relays add airtime). Press **Ping again**. Several in a row with a direct path: the node may hear us only through a relay; compare with a ping from the other side. |
 | A new feature doesn't show on a page that was already open | The page predates the auto-reload. Reload it once (Ctrl+Shift+R). |
 | No announces and no messages | Run `~/rns-web-venv/bin/rnstatus`. Check that the RNode interface is up and the radio settings match your network. Restart `rnsd`, then `rns-web`. |
