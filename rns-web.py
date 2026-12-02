@@ -374,11 +374,20 @@ class AnnounceHandler:
                     # ("D" = 0x44). Read only the first object: LXMF >= 1.3
                     # appends extra data after the list.
                     if 0x90 <= app_data[0] <= 0x9f:
-                        _up = msgpack.Unpacker()
+                        # strict_map_key=False: propagation announces carry a
+                        # metadata map with integer keys, which msgpack refuses
+                        # by default (the raw bytes were then shown as the name).
+                        _up = msgpack.Unpacker(strict_map_key=False)
                         _up.feed(app_data)
                         decoded = next(_up)
-                        v = decoded[0] if isinstance(decoded, list) and decoded else None
-                        disp_name = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v or "")
+                        v = None
+                        if isinstance(decoded, list) and decoded:
+                            v = decoded[0]
+                            if not isinstance(v, (bytes, str)):
+                                # lxmf.propagation: [enabled, timebase, ..., {1: name}]
+                                meta = next((x for x in reversed(decoded) if isinstance(x, dict)), {})
+                                v = meta.get(1)
+                        disp_name = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
                     else:
                         disp_name = app_data.decode("utf-8", errors="replace")
                 except Exception:
