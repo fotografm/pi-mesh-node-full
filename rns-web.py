@@ -86,6 +86,46 @@ def sanitise_name(raw: str, fallback: str) -> str:
         return fallback
     return cleaned
 
+def name_from_app_data(app_data) -> str:
+    """Display name from announce app_data ("" if none).
+    LXMF sends a msgpack list [name, stamp_cost, ...] (LXMF >= 1.3: more items
+    plus trailing data); propagation nodes [enabled, timebase, ..., {1: name}];
+    NomadNet nodes and old LXMF plain UTF-8. Only a fixarray first byte
+    (0x90-0x9f, never valid at the start of UTF-8) means msgpack, otherwise a
+    text name is misread ("Ding..." -> 68). Only the first object is read, and
+    strict_map_key=False allows the propagation metadata's integer keys."""
+    if not app_data:
+        return ""
+    try:
+        import msgpack
+        if 0x90 <= app_data[0] <= 0x9f:
+            _up = msgpack.Unpacker(strict_map_key=False)
+            _up.feed(app_data)
+            decoded = next(_up)
+            v = None
+            if isinstance(decoded, list) and decoded:
+                v = decoded[0]
+                if not isinstance(v, (bytes, str)):
+                    meta = next((x for x in reversed(decoded) if isinstance(x, dict)), {})
+                    v = meta.get(1)
+            return v.decode("utf-8", errors="replace") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
+        return app_data.decode("utf-8", errors="replace")
+    except Exception:
+        try:
+            return app_data.decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+def known_name(hash_hex: str) -> str:
+    """Name from Reticulum's stored announce data (survives rns-web restarts),
+    for senders/conversations stored without a name. "" if unknown."""
+    try:
+        app = RNS.Identity.recall_app_data(bytes.fromhex(hash_hex))
+        return sanitise_name(name_from_app_data(app), "")
+    except Exception:
+        return ""
+
+
 # ── Hash deduplication ────────────────────────────────────────────────────────
 _canonical_hash: dict = {}
 _canonical_lock = threading.Lock()
@@ -232,7 +272,12 @@ def db_get_conversations() -> list:
         ORDER BY ts DESC
     """, (_cleared_at(),)).fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    convs = [dict(r) for r in rows]
+    for c in convs:
+        if not c.get("peer_name"):
+            # stored without a name (sender unknown when the message arrived)
+            c["peer_name"] = known_name(c["peer_hash"])
+    return convs
 
 # ── WebSocket broadcast ───────────────────────────────────────────────────────
 
@@ -362,38 +407,7 @@ class AnnounceHandler:
             log.debug("Announce ignored (not LXMF/NomadNet): %s", hash_hex[:12])
             return
 
-        try:
-            if app_data:
-                try:
-                    import msgpack
-                    # LXMF sends a msgpack list [name, stamp_cost, ...]; NomadNet
-                    # nodes and old LXMF send the name as plain UTF-8 text.
-                    # Only a fixarray first byte (0x90-0x9f, never valid at the
-                    # start of UTF-8 text) means msgpack. Without this check a
-                    # text name was misread, e.g. "Ding…" became the number 68
-                    # ("D" = 0x44). Read only the first object: LXMF >= 1.3
-                    # appends extra data after the list.
-                    if 0x90 <= app_data[0] <= 0x9f:
-                        # strict_map_key=False: propagation announces carry a
-                        # metadata map with integer keys, which msgpack refuses
-                        # by default (the raw bytes were then shown as the name).
-                        _up = msgpack.Unpacker(strict_map_key=False)
-                        _up.feed(app_data)
-                        decoded = next(_up)
-                        v = None
-                        if isinstance(decoded, list) and decoded:
-                            v = decoded[0]
-                            if not isinstance(v, (bytes, str)):
-                                # lxmf.propagation: [enabled, timebase, ..., {1: name}]
-                                meta = next((x for x in reversed(decoded) if isinstance(x, dict)), {})
-                                v = meta.get(1)
-                        disp_name = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else (v if isinstance(v, str) else "")
-                    else:
-                        disp_name = app_data.decode("utf-8", errors="replace")
-                except Exception:
-                    disp_name = app_data.decode("utf-8", errors="replace")
-        except Exception:
-            pass
+        disp_name = name_from_app_data(app_data)
 
         disp_name = sanitise_name(disp_name, hash_hex[:12] + "…")
         canon = canonical_peer_hash(hash_hex, disp_name, is_lxmf=(kind == "lxmf.delivery"))
@@ -439,6 +453,11 @@ def lxmf_delivery(message: LXMF.LXMessage):
                     if canon == raw_hash or raw_hash == canon:
                         peer_name = name
                         break
+
+        if not peer_name:
+            # Not in this run's announce list (e.g. rns-web restarted since the
+            # sender's last announce): use Reticulum's stored announce data.
+            peer_name = known_name(raw_hash)
 
         canon_hash = canonical_peer_hash(raw_hash, peer_name, is_lxmf=True)
 
