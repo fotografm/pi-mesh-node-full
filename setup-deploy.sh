@@ -1,10 +1,14 @@
 #!/bin/bash
 # setup-deploy.sh
 # Run on the DESKTOP to transfer all files to the Pi.
-# Edit PI_IP below to match your Pi's ethernet IP.
+# Give the Pi's ethernet IP:  ./setup-deploy.sh <pi-ip>  (or PI_IP= in site.env).
 set -e
 
-PI_IP="198.51.100.225"
+# Site addresses are not kept in git: give them on the command line or put
+# them in site.env next to this script (copy site.env.example; site.env is ignored).
+[ -f "$(dirname "$0")/site.env" ] && . "$(dirname "$0")/site.env"
+PI_IP=${1:-${PI_IP:-}}
+[ -n "${PI_IP:-}" ] || { echo "Give the Pi IP: $0 <ip>, or set PI_IP= in site.env (see site.env.example)"; exit 1; }
 PI_USER="user"
 PI="$PI_USER@$PI_IP"
 

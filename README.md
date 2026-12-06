@@ -492,6 +492,14 @@ Use a strong WPA2 password, and don't connect the Pi to a network you don't cont
 
 ---
 
+## Site addresses
+
+No real IP addresses are kept in this repository: the examples use the
+documentation ranges 192.0.2.x / 198.51.100.x / 203.0.113.x. Give your own
+addresses on the command line, or copy `site.env.example` to `site.env` next
+to the scripts and fill it in once. `site.env` is listed in `.gitignore`, so it
+never ends up in git.
+
 ## License
 
 MIT
